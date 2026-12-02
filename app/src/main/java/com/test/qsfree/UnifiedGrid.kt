@@ -32,6 +32,8 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
     private var personal: Area? = null
     private var other: Area? = null
     private var root: ViewGroup? = null
+    private var rootComponent: Any? = null
+    private val hiddenReported = HashSet<String>()
     private var pageIndicator: View? = null
     private var container: ArrangeLayer? = null
     /** Scrolls the grid when it is taller than the space of the two stock areas. */
@@ -72,6 +74,7 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         val otherComponent = type.field("qsOtherTilesComponent").get(component) ?: return
         val personalView = type.field("personalContainerView").get(component) as? ViewGroup ?: return
         val otherView = type.field("otherTilesContainerView").get(component) as? ViewGroup ?: return
+        rootComponent = component
         personal = Area(personalComponent, personalView)
         other = Area(otherComponent, otherView)
         pageIndicator = runCatching { type.field("pageIndicatorParent").get(component) as? View }.getOrNull()
@@ -127,7 +130,10 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         personal?.recycler?.visibility = stockVisibility
         other?.recycler?.visibility = stockVisibility
         pageIndicator?.visibility = stockVisibility
-        scroller?.visibility = if (hideStock) View.VISIBLE else View.GONE
+        scroller?.let { grid ->
+            if (!hideStock) grid.visibility = View.GONE
+            else if (grid.visibility == View.GONE) grid.visibility = View.VISIBLE
+        }
     }
 
     private fun followStockAreas() {
@@ -136,6 +142,8 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         val top = personal?.recycler ?: return
         val bottom = other?.recycler ?: return
         if (top.visibility != View.INVISIBLE) applyStockVisibility()
+        followExpansion(grid)
+        keepItemsShown()
         val rootPos = IntArray(2).also(rootView::getLocationInWindow)
         val topPos = IntArray(2).also(top::getLocationInWindow)
         val bottomPos = IntArray(2).also(bottom::getLocationInWindow)
@@ -152,6 +160,33 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
             params.topMargin = y
             grid.layoutParams = params
             postRebuild()
+        }
+    }
+
+    /**
+     * The stock panel fades and slides its items in as it is pulled down (and out as it closes); the grid
+     * follows the panel's expansion so it does not stay on the home screen (device video of 0.9).
+     */
+    private fun followExpansion(grid: View) {
+        val component = rootComponent ?: return
+        val fraction = runCatching { component.javaClass.field("expandedFraction").getFloat(component) }.getOrNull() ?: return
+        val f = fraction.coerceIn(0f, 1f)
+        grid.alpha = f * f
+        grid.translationY = -(1f - f) * grid.resources.displayMetrics.density * SLIDE_DP
+        val shown = f > 0.01f
+        if (grid.visibility == View.VISIBLE && !shown) grid.visibility = View.INVISIBLE
+        else if (grid.visibility == View.INVISIBLE && shown) grid.visibility = View.VISIBLE
+    }
+
+    /** Stock code sometimes hides a holder's view (seen: the brightness/volume block vanished); show it again. */
+    private fun keepItemsShown() {
+        laidOut.forEach { item ->
+            val v = item.view
+            if (v.visibility != View.VISIBLE || v.alpha < 1f) {
+                if (hiddenReported.add(item.spec)) diag("item ${item.spec} was hidden (visibility=${v.visibility}, alpha=${v.alpha}); shown again")
+                v.visibility = View.VISIBLE
+                v.alpha = 1f
+            }
         }
     }
 
@@ -302,8 +337,27 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         }
 
         private fun onGrip(index: Int, x: Float, y: Float): Boolean {
-            val view = laidOut.getOrNull(index)?.view ?: return false
-            return x >= view.right - gripSize && y >= view.bottom - gripSize
+            val (right, bottom) = gripCorner(index) ?: return false
+            return x >= right - gripSize && x <= right + gripSize / 2 && y >= bottom - gripSize && y <= bottom + gripSize / 2
+        }
+
+        /**
+         * Bottom-right corner of an item's visible shape: a round 1x1 tile's circle (as wide as a capsule is
+         * tall, at the top of its cell above the label), otherwise the item's own box.
+         */
+        fun gripCorner(index: Int): Pair<Float, Float>? {
+            val item = laidOut.getOrNull(index) ?: return null
+            val place = places.getOrNull(index) ?: return null
+            val v = item.view
+            val m = metrics ?: return null
+            if (!item.topArea && place.cols == 1 && place.rows == 1) {
+                val d = m.topCellHeight.toFloat().coerceAtMost(v.width.toFloat())
+                val cx = (v.left + v.right) / 2f
+                val r = d / 2f
+                // The point of the circle at 45 degrees, where the stock handle sits.
+                return Pair(cx + r * 0.7071f, v.top + r + r * 0.7071f)
+            }
+            return Pair(v.right.toFloat(), v.bottom.toFloat())
         }
 
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
@@ -371,10 +425,11 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
             // A short corner arc inside each item's bottom-right corner, like the stock resize handle.
             val inset = 10 * density
             val size = 18 * density
-            laidOut.forEach { item ->
-                val v = item.view
-                val right = v.right - inset
-                val bottom = v.bottom - inset
+            laidOut.indices.forEach { index ->
+                val (cornerX, cornerY) = gripCorner(index) ?: return@forEach
+                val round = !laidOut[index].topArea && places.getOrNull(index)?.let { it.cols == 1 && it.rows == 1 } == true
+                val right = if (round) cornerX + size * 0.3f else cornerX - inset
+                val bottom = if (round) cornerY + size * 0.3f else cornerY - inset
                 canvas.drawArc(right - 2 * size, bottom - 2 * size, right, bottom, 0f, 90f, false, gripPaint)
             }
         }
@@ -485,6 +540,7 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         const val EDIT_ADAPTER = "com.oplus.systemui.plugins.qs.customize.view.EditTileAdapter"
         const val LAYOUT_PREFS = "qsfree_layout"
         const val GRIP_DP = 40f
+        const val SLIDE_DP = 40f
         const val MAX_ROWS_PER_ITEM = 6
 
         fun Method.accessible(): Method = apply { isAccessible = true }
