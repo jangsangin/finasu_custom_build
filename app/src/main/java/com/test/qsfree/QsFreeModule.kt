@@ -14,9 +14,7 @@ class QsFreeModule : XposedModule() {
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         if (param.packageName != SYSTEM_UI || !installed.compareAndSet(false, true)) return
-        runCatching { QsFreeHooks(this).install(param.classLoader) }
-            .onSuccess { log(Log.INFO, TAG, "Control Center hooks installed") }
-            .onFailure { log(Log.ERROR, TAG, "Control Center hooks unavailable", it) }
+        // QsFreeHooks (stock-editor resize experiments) is not installed: the single box arranges items itself.
         runCatching { UnifiedGrid(this, param.classLoader).install() }
             .onFailure { log(Log.ERROR, TAG, "Unified grid unavailable", it) }
     }

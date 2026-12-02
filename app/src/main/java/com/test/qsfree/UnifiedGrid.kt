@@ -1,7 +1,12 @@
 package com.test.qsfree
 
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.util.Log
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.FrameLayout
@@ -10,22 +15,25 @@ import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Method
 
 /**
- * Stage 1 of the single Control Center box: outside edit mode, the top (personal) area and the lower tile
- * area are hidden and every item of both is shown in one grid of our own (4 columns of the lower area's
- * cell size). The views are the stock ones: each item is created and bound by its own area's adapter, so
- * tiles, media and sliders look and behave as usual. Positions come from [GridPacker]; there is no
- * editing yet. In the stock edit mode the stock areas come back so tiles can still be added and removed.
+ * The single Control Center box. The top (personal) area and the lower tile area are hidden and every item
+ * of both is shown in one grid of our own (4 columns of the lower area's cell size). The views are the
+ * stock ones: each item is created and bound by its own area's adapter, so tiles, media and sliders look
+ * and behave as usual.
+ *
+ * Stage 2: in the stock edit mode (pencil) the grid is arranged in place: drag an item to move it, drag its
+ * bottom-right grip to resize it; items it covers move to free cells. Places are saved per tile spec in
+ * SystemUI's own preferences. The stock "+" and "Done" still add tiles and end editing.
  */
 internal class UnifiedGrid(private val xposed: XposedInterface, private val loader: ClassLoader) {
     private class Area(val component: Any, val recycler: ViewGroup)
 
-    private class Item(val holder: Any, val view: View, val key: Long)
+    private class Item(val holder: Any, val view: View, val key: Long, var spec: String = "")
 
     private var personal: Area? = null
     private var other: Area? = null
     private var root: ViewGroup? = null
     private var pageIndicator: View? = null
-    private var container: FrameLayout? = null
+    private var container: ArrangeLayer? = null
     /** Scrolls the grid when it is taller than the space of the two stock areas. */
     private var scroller: ScrollView? = null
     private val items = LinkedHashMap<Long, Item>()
@@ -34,6 +42,10 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
     private var rebuildPosted = false
     private var reportedFailure = false
     private var lastSummary = ""
+    /** Items in grid order with their places, as last laid out. */
+    private var laidOut: List<Item> = emptyList()
+    private var places: List<GridPacker.Place> = emptyList()
+    private var metrics: Metrics? = null
 
     fun install() {
         val rootComponent = loader.loadClass(ROOT_COMPONENT)
@@ -67,7 +79,7 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         root = rootView
         scroller?.let { (it.parent as? ViewGroup)?.removeView(it) }
         items.clear()
-        val grid = FrameLayout(rootView.context).apply {
+        val grid = ArrangeLayer(rootView.context).apply {
             clipChildren = false
             clipToPadding = false
         }
@@ -102,13 +114,15 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
     private fun setEditMode(enabled: Boolean) {
         editMode = enabled
         safely {
+            if (!enabled) container?.finishGesture()
             applyStockVisibility()
-            if (!enabled) postRebuild()
+            container?.invalidate()
+            postRebuild()
         }
     }
 
     private fun applyStockVisibility() {
-        val hideStock = !editMode && container != null
+        val hideStock = container != null
         val stockVisibility = if (hideStock) View.INVISIBLE else View.VISIBLE
         personal?.recycler?.visibility = stockVisibility
         other?.recycler?.visibility = stockVisibility
@@ -121,7 +135,7 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         val rootView = root ?: return
         val top = personal?.recycler ?: return
         val bottom = other?.recycler ?: return
-        if (!editMode && top.visibility != View.INVISIBLE) applyStockVisibility()
+        if (top.visibility != View.INVISIBLE) applyStockVisibility()
         val rootPos = IntArray(2).also(rootView::getLocationInWindow)
         val topPos = IntArray(2).also(top::getLocationInWindow)
         val bottomPos = IntArray(2).also(bottom::getLocationInWindow)
@@ -152,8 +166,8 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
     }
 
     private fun rebuild() {
-        if (editMode) return
         val grid = container ?: return
+        if (grid.dragging) return
         val top = personal ?: return
         val bottom = other ?: return
         val metrics = cellMetrics(bottom.recycler) ?: return
@@ -169,30 +183,25 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
             val span = spanOf(gridData)
             if (area === top) span.copy(cols = span.cols * 2) else span
         }
-        val placements = GridPacker.pack(sizes, GridPacker.COLUMNS)
+        val specs = entries.map { (area, _, gridData) -> specOf(gridData, area === top) }
+        val saved = loadPlaces(grid.context)
+        val placements = GridPacker.arrange(sizes, specs.map { saved[it] }, GridPacker.COLUMNS)
+        this.metrics = metrics
+        val order = ArrayList<Item>()
         val keep = HashSet<Long>()
-        entries.forEachIndexed { order, (area, index, gridData) ->
+        entries.forEachIndexed { _, (area, index, gridData) ->
             val adapter = adapterOf(area) ?: return@forEachIndexed
             val key = uniqueIdOf(gridData) xor (if (area === top) 0L else Long.MIN_VALUE)
             keep += key
             val item = items[key] ?: createItem(adapter, grid, index, key) ?: return@forEachIndexed
             items[key] = item
+            item.spec = specs[order.size]
             bind(adapter, item.holder, index)
-            val place = placements[order]
-            val params = (item.view.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(0, 0)
-            params.width = place.cols * metrics.cellWidth + (place.cols - 1) * metrics.hGap
-            params.height = place.rows * metrics.cellHeight + (place.rows - 1) * metrics.vGap
-            params.leftMargin = metrics.left + place.col * (metrics.cellWidth + metrics.hGap)
-            params.topMargin = place.row * (metrics.cellHeight + metrics.vGap)
-            if (item.view.parent == null) grid.addView(item.view, params) else item.view.layoutParams = params
+            order += item
         }
-        val rowsUsed = placements.maxOfOrNull { it.row + it.rows } ?: 0
-        val contentHeight = rowsUsed * (metrics.cellHeight + metrics.vGap)
-        val gridParams = grid.layoutParams
-        if (gridParams != null && gridParams.height != contentHeight) {
-            gridParams.height = contentHeight
-            grid.layoutParams = gridParams
-        }
+        laidOut = order
+        places = placements.take(order.size)
+        applyPlaces()
         val gone = items.keys.filter { it !in keep }
         gone.forEach { key ->
             val item = items.remove(key) ?: return@forEach
@@ -205,6 +214,156 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         if (summary == lastSummary) return
         lastSummary = summary
         diag("unified grid: ${entries.size} items, ${placements.maxOfOrNull { it.row + it.rows } ?: 0} rows, cell ${metrics.cellWidth}x${metrics.cellHeight}")
+    }
+
+    /** Lays [laidOut] out at [places] and sizes the grid to its rows (plus one free row while arranging). */
+    private fun applyPlaces() {
+        val grid = container ?: return
+        val m = metrics ?: return
+        laidOut.forEachIndexed { i, item ->
+            val place = places.getOrNull(i) ?: return@forEachIndexed
+            val params = (item.view.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(0, 0)
+            params.width = place.cols * m.cellWidth + (place.cols - 1) * m.hGap
+            params.height = place.rows * m.cellHeight + (place.rows - 1) * m.vGap
+            params.leftMargin = m.left + place.col * (m.cellWidth + m.hGap)
+            params.topMargin = place.row * (m.cellHeight + m.vGap)
+            if (item.view.parent == null) grid.addView(item.view, params) else item.view.layoutParams = params
+        }
+        val rowsUsed = (places.maxOfOrNull { it.row + it.rows } ?: 0) + if (editMode) 1 else 0
+        val contentHeight = rowsUsed * (m.cellHeight + m.vGap)
+        val gridParams = grid.layoutParams
+        if (gridParams != null && gridParams.height != contentHeight) {
+            gridParams.height = contentHeight
+            grid.layoutParams = gridParams
+        }
+        grid.invalidate()
+    }
+
+    private fun loadPlaces(context: Context): Map<String, GridPacker.Place> =
+        runCatching { prefs(context).all }.getOrNull().orEmpty().mapNotNull { (key, value) ->
+            val parts = (value as? String)?.split(',')?.mapNotNull { it.toIntOrNull() } ?: return@mapNotNull null
+            if (parts.size != 4) null else key to GridPacker.Place(parts[0], parts[1], parts[2], parts[3])
+        }.toMap()
+
+    private fun savePlaces(context: Context) {
+        val editor = prefs(context).edit().clear()
+        laidOut.forEachIndexed { i, item ->
+            val p = places.getOrNull(i) ?: return@forEachIndexed
+            if (item.spec.isNotEmpty()) editor.putString(item.spec, "${p.col},${p.row},${p.cols},${p.rows}")
+        }
+        editor.apply()
+    }
+
+    private fun prefs(context: Context) = context.getSharedPreferences(LAYOUT_PREFS, Context.MODE_PRIVATE)
+
+    /** Stable key of an item across sessions: the tile spec, or the kind of a media / slider block. */
+    private fun specOf(gridData: Any, topArea: Boolean): String {
+        val data = gridData.javaClass.findMethod("getData", 0)?.invoke(gridData) ?: return ""
+        val spec = runCatching { data.javaClass.findMethod("getSpec", 0)?.invoke(data) as? String }.getOrNull()
+        return spec ?: ((if (topArea) "top:" else "low:") + data.javaClass.simpleName)
+    }
+
+    /**
+     * The grid itself. While arranging (stock edit mode) it takes drags: on an item's body to move it, on its
+     * bottom-right grip to resize it; taps still reach the item (the stock remove button).
+     */
+    private inner class ArrangeLayer(context: Context) : FrameLayout(context) {
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop
+        private val gripSize = (context.resources.displayMetrics.density * GRIP_DP).toInt()
+        private val gripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCCFFFFFF.toInt() }
+        private var target = -1
+        private var resizing = false
+        private var downX = 0f
+        private var downY = 0f
+        private var startPlaces: List<GridPacker.Place> = emptyList()
+        var dragging = false
+            private set
+
+        init {
+            setWillNotDraw(false)
+        }
+
+        fun finishGesture() {
+            if (dragging) savePlaces(context)
+            dragging = false
+            target = -1
+        }
+
+        private fun hit(x: Float, y: Float): Int = laidOut.indexOfFirst { item ->
+            x >= item.view.left && x < item.view.right && y >= item.view.top && y < item.view.bottom
+        }
+
+        private fun onGrip(index: Int, x: Float, y: Float): Boolean {
+            val view = laidOut.getOrNull(index)?.view ?: return false
+            return x >= view.right - gripSize && y >= view.bottom - gripSize
+        }
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            if (!editMode) return false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    target = hit(ev.x, ev.y)
+                    resizing = target >= 0 && onGrip(target, ev.x, ev.y)
+                    downX = ev.x
+                    downY = ev.y
+                    startPlaces = places
+                    dragging = false
+                    if (resizing) startDrag()
+                    return resizing
+                }
+                MotionEvent.ACTION_MOVE -> if (target >= 0 && (Math.abs(ev.x - downX) > slop || Math.abs(ev.y - downY) > slop)) {
+                    startDrag()
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun startDrag() {
+            dragging = true
+            parent?.requestDisallowInterceptTouchEvent(true)
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            if (!editMode || target < 0) return false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> safely { dragTo(ev.x - downX, ev.y - downY) }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> safely { finishGesture() }
+            }
+            return true
+        }
+
+        private fun dragTo(dx: Float, dy: Float) {
+            val m = metrics ?: return
+            val start = startPlaces.getOrNull(target) ?: return
+            val pitchX = (m.cellWidth + m.hGap).toFloat()
+            val pitchY = (m.cellHeight + m.vGap).toFloat()
+            val wanted = if (resizing) {
+                start.copy(
+                    cols = (start.cols + Math.round(dx / pitchX)).coerceIn(1, GridPacker.COLUMNS - start.col),
+                    rows = (start.rows + Math.round(dy / pitchY)).coerceIn(1, MAX_ROWS_PER_ITEM),
+                )
+            } else {
+                start.copy(
+                    col = (start.col + Math.round(dx / pitchX)).coerceIn(0, GridPacker.COLUMNS - start.cols),
+                    row = (start.row + Math.round(dy / pitchY)).coerceAtLeast(0),
+                )
+            }
+            if (wanted == places.getOrNull(target)) return
+            val moved = GridPacker.relocate(startPlaces, target, wanted, GridPacker.COLUMNS) ?: return
+            places = moved
+            applyPlaces()
+        }
+
+        override fun dispatchDraw(canvas: Canvas) {
+            super.dispatchDraw(canvas)
+            if (!editMode) return
+            val radius = gripSize / 4f
+            laidOut.forEach { item ->
+                val v = item.view
+                canvas.drawCircle(v.right - radius * 1.5f, v.bottom - radius * 1.5f, radius, gripPaint)
+            }
+        }
     }
 
     private fun createItem(adapter: Any, grid: ViewGroup, index: Int, key: Long): Item? {
@@ -297,6 +456,9 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         const val ROOT_VIEW = "com.oplus.systemui.plugins.qs.OplusQSRootView"
         const val PERSONAL = "com.oplus.systemui.plugins.qs.customize.component.OplusQSPersonalComponent"
         const val EDIT_ADAPTER = "com.oplus.systemui.plugins.qs.customize.view.EditTileAdapter"
+        const val LAYOUT_PREFS = "qsfree_layout"
+        const val GRIP_DP = 40f
+        const val MAX_ROWS_PER_ITEM = 6
 
         fun Method.accessible(): Method = apply { isAccessible = true }
 

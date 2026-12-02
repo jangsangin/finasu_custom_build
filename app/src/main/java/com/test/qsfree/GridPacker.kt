@@ -38,4 +38,57 @@ internal object GridPacker {
             place.also(::mark)
         }
     }
+
+    private fun Place.overlaps(other: Place) =
+        col < other.col + other.cols && other.col < col + cols && row < other.row + other.rows && other.row < row + rows
+
+    private fun fits(place: Place, columns: Int) = place.col >= 0 && place.row >= 0 && place.col + place.cols <= columns
+
+    /**
+     * Places items at their saved place when it is valid and free (in order), then packs the others into
+     * the free cells first-fit. [saved] is aligned with [spans]; a saved place keeps its own size.
+     */
+    fun arrange(spans: List<Span>, saved: List<Place?>, columns: Int): List<Place> {
+        val result = arrayOfNulls<Place>(spans.size)
+        val taken = ArrayList<Place>()
+        saved.forEachIndexed { index, place ->
+            if (place != null && place.cols >= 1 && place.rows >= 1 && fits(place, columns) && taken.none { it.overlaps(place) }) {
+                result[index] = place
+                taken += place
+            }
+        }
+        spans.forEachIndexed { index, span ->
+            if (result[index] == null) result[index] = firstFree(span, taken, columns).also { taken += it }
+        }
+        return result.map { checkNotNull(it) }
+    }
+
+    /**
+     * Moves or resizes item [index] to [target]; items it now covers are re-packed first-fit around the
+     * rest, keeping their order. Returns null when [target] does not fit the columns.
+     */
+    fun relocate(places: List<Place>, index: Int, target: Place, columns: Int): List<Place>? {
+        if (target.cols < 1 || target.rows < 1 || !fits(target, columns)) return null
+        val result = places.toMutableList()
+        result[index] = target
+        val displaced = places.indices.filter { it != index && result[it].overlaps(target) }
+        val taken = result.filterIndexed { i, _ -> i !in displaced }.toMutableList()
+        displaced.forEach { i ->
+            result[i] = firstFree(Span(places[i].cols, places[i].rows), taken, columns).also { taken += it }
+        }
+        return result
+    }
+
+    private fun firstFree(span: Span, taken: List<Place>, columns: Int): Place {
+        val cols = span.cols.coerceIn(1, columns)
+        val rows = span.rows.coerceAtLeast(1)
+        var row = 0
+        while (true) {
+            for (col in 0..columns - cols) {
+                val candidate = Place(col, row, cols, rows)
+                if (taken.none { it.overlaps(candidate) }) return candidate
+            }
+            row++
+        }
+    }
 }
