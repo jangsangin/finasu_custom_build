@@ -23,6 +23,9 @@ internal object QsFreeRules {
     fun editRows(requested: Int, enteringEditMode: Boolean): Int =
         if (enteringEditMode && requested == OEM_EDIT_ROWS) FREE_EDIT_ROWS else requested
 
+    /** The editor's data layer lays the top area out on the shared tile grid (4 rows); give it the top area's rows. */
+    fun topAreaGridRows(gridRows: Int): Int = maxOf(gridRows, FREE_EDIT_ROWS)
+
     /** Outside edit mode the lower area is hidden once every tile has moved to the top area. */
     fun hideLowerArea(editMode: Boolean, lowerTiles: Int?): Boolean = !editMode && lowerTiles == 0
 

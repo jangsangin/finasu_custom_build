@@ -138,7 +138,51 @@ internal class QsFreeHooks(private val xposed: XposedInterface) {
                 panel.layoutParams = params
             }
         }
+        installTopAreaGrid(loader)
         log(Log.INFO, "Single top area hooks installed")
+    }
+
+    /**
+     * The editor's data layer (add, resize, drag, rearrange in the top area) works on the shared tile grid,
+     * 4 rows by default, so with a 6-row top area it reported "not enough space" and refused to resize tiles
+     * in rows 5 and 6. Top-area actions (BaseActionForA) and the top-area resize-size query get a grid with
+     * the top area's rows; the lower area keeps the original grid.
+     */
+    private fun installTopAreaGrid(loader: ClassLoader) {
+        val intType = Int::class.javaPrimitiveType!!
+        val gridClass = loader.loadClass(GRID_INFO)
+        val userId = gridClass.field("userId")
+        val gridCol = gridClass.field("gridCol")
+        val gridRow = gridClass.field("gridRow")
+        val newGrid = gridClass.getDeclaredConstructor(intType, intType, intType).apply { isAccessible = true }
+
+        fun topAreaGrid(grid: Any?): Any? {
+            if (grid == null || !gridClass.isInstance(grid)) return grid
+            val rows = gridRow.getInt(grid)
+            val wanted = QsFreeRules.topAreaGridRows(rows)
+            return if (wanted == rows) grid else newGrid.newInstance(userId.getInt(grid), gridCol.getInt(grid), wanted)
+        }
+
+        val actionForA = loader.loadClass(ACTION_FOR_A)
+        before(actionForA.method("apply", List::class.java, gridClass, List::class.java, loader.loadClass(CONTINUATION))) { _, args ->
+            args[1] = topAreaGrid(args[1])
+        }
+        val interactor = loader.loadClass(EDIT_INTERACTOR)
+        val interactorGrid = interactor.field("gridInfo")
+        hook(interactor.method("getActualSupportSize", intType)) { chain ->
+            val self = chain.thisObject
+            synchronized(interactorGrid) {
+                val original = runCatching { interactorGrid.get(self) }.getOrNull()
+                val enlarged = runCatching { topAreaGrid(original) }.getOrNull()
+                if (original == null || enlarged == null || enlarged === original) return@hook chain.proceed()
+                interactorGrid.set(self, enlarged)
+                try {
+                    chain.proceed()
+                } finally {
+                    interactorGrid.set(self, original)
+                }
+            }
+        }
     }
 
     private fun hook(method: Executable, hooker: XposedInterface.Hooker) {
@@ -186,6 +230,10 @@ internal class QsFreeHooks(private val xposed: XposedInterface) {
         const val AREA_PROXY = "com.oplus.systemui.plugins.qs.customize.component.proxy.CellSizeChangeProxy"
         const val CALCULATOR = "com.oplus.systemui.plugins.qs.CellCalculatorManager"
         const val ADD_TILE = "com.oplus.systemui.plugins.qs.addtile.AddTileComponent"
+        const val GRID_INFO = "com.oplus.systemui.plugins.qs.customize.data.model.GridInfoEntity"
+        const val ACTION_FOR_A = "com.oplus.systemui.plugins.qs.customize.data.repo.changeaction.BaseActionForA"
+        const val EDIT_INTERACTOR = "com.oplus.systemui.plugins.qs.customize.viewmodel.interactor.TileEditInteractor"
+        const val CONTINUATION = "kotlin.coroutines.Continuation"
         const val ADD_PANEL_MIN_SCREEN_SHARE = 0.45f
     }
 }

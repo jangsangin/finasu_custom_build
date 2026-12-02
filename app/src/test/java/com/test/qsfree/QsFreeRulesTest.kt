@@ -34,4 +34,10 @@ class QsFreeRulesTest {
         assertEquals(false, QsFreeRules.hideLowerArea(editMode = false, lowerTiles = 3))
         assertEquals(false, QsFreeRules.hideLowerArea(editMode = false, lowerTiles = null))
     }
+
+    @Test fun topAreaDataGridMatchesTheBiggerTopArea() {
+        assertEquals(6, QsFreeRules.topAreaGridRows(4))
+        assertEquals(6, QsFreeRules.topAreaGridRows(2))
+        assertEquals(7, QsFreeRules.topAreaGridRows(7))
+    }
 }
