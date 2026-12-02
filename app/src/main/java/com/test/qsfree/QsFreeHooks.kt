@@ -24,7 +24,7 @@ internal class QsFreeHooks(private val xposed: XposedInterface) {
 
     fun install(loader: ClassLoader) {
         installResize(loader)
-        runCatching { installOneArea(loader) }.onFailure { log(Log.WARN, "Single top area unavailable", it) }
+        // Stage 1 of the single box (UnifiedGrid) replaces the bigger-top-area experiment (installOneArea).
     }
 
     private fun installResize(loader: ClassLoader) {

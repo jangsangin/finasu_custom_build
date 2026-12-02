@@ -16,10 +16,9 @@ class QsFreeModule : XposedModule() {
         if (param.packageName != SYSTEM_UI || !installed.compareAndSet(false, true)) return
         runCatching { QsFreeHooks(this).install(param.classLoader) }
             .onSuccess { log(Log.INFO, TAG, "Control Center hooks installed") }
-            .onFailure {
-                installed.set(false)
-                log(Log.ERROR, TAG, "Control Center hooks unavailable", it)
-            }
+            .onFailure { log(Log.ERROR, TAG, "Control Center hooks unavailable", it) }
+        runCatching { UnifiedGrid(this, param.classLoader).install() }
+            .onFailure { log(Log.ERROR, TAG, "Unified grid unavailable", it) }
     }
 
     companion object {
