@@ -30,14 +30,15 @@ internal object QsFreeRules {
     fun hideLowerArea(editMode: Boolean, lowerTiles: Int?): Boolean = !editMode && lowerTiles == 0
 
     /**
-     * New valid sizes for a tile, or null to keep the OEM list. Only single-size 1x1/2x1 tiles gain
-     * the other small size; tiles that already offer several sizes (media, etc.) and larger blocks
-     * (sliders) are left as the OEM defined them.
+     * New valid sizes for a tile, or null to keep the OEM list. Only 1x1 tiles (the round tiles of the lower
+     * area) gain 2x1, and keep 1x1 so they can shrink back. The top area merges two columns into one cell,
+     * so 2x1 is its smallest size: its 2x1 tiles never get 1x1 (that size broke the layout on device).
      */
     fun expandedSizes(current: Size?, valid: List<Size>?): List<Size>? {
         if (current !in SMALL_SIZES) return null
-        if (valid != null && valid.distinct().size > 1) return null
-        if (valid != null && valid.isNotEmpty() && valid.any { it !in SMALL_SIZES }) return null
-        return SMALL_SIZES
+        val distinct = valid.orEmpty().distinct()
+        if (distinct.size > 1) return null
+        val oneByOneTile = current == ONE_X_ONE || distinct == listOf(ONE_X_ONE)
+        return if (oneByOneTile) SMALL_SIZES else null
     }
 }

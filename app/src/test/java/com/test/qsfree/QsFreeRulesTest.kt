@@ -11,7 +11,13 @@ class QsFreeRulesTest {
     @Test fun singleSizeSmallTilesGainTheOtherSmallSize() {
         assertEquals(small, QsFreeRules.expandedSizes(Size(1, 1), null))
         assertEquals(small, QsFreeRules.expandedSizes(Size(1, 1), listOf(Size(1, 1))))
-        assertEquals(small, QsFreeRules.expandedSizes(Size(2, 1), emptyList()))
+        assertEquals(small, QsFreeRules.expandedSizes(Size(2, 1), listOf(Size(1, 1)))) // round tile made wide
+    }
+
+    @Test fun topAreaCapsulesNeverGetOneByOne() {
+        assertNull(QsFreeRules.expandedSizes(Size(2, 1), listOf(Size(2, 1))))
+        assertNull(QsFreeRules.expandedSizes(Size(2, 1), emptyList()))
+        assertNull(QsFreeRules.expandedSizes(Size(2, 1), null))
     }
 
     @Test fun oemMultiSizeTilesAndLargeBlocksAreKept() {

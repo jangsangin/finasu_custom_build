@@ -180,6 +180,11 @@ internal class QsFreeHooks(private val xposed: XposedInterface) {
                 if (table.size != rows || tableCols != cols) pages[index] = null
             }
         }
+        // On "Done" TileEditInteractor.checkTiles validates the top area against the 4-row grid; a tile in
+        // row 5 or 6 failed it and every change of the session was reverted (device test of 0.3).
+        before(loader.loadClass(TILE_CHECK).method("checkTiles", List::class.java, gridClass)) { _, args ->
+            args[1] = topAreaGrid(args[1])
+        }
         val actionForA = loader.loadClass(ACTION_FOR_A)
         before(actionForA.method("apply", List::class.java, gridClass, List::class.java, loader.loadClass(CONTINUATION))) { _, args ->
             args[1] = topAreaGrid(args[1])
@@ -247,6 +252,7 @@ internal class QsFreeHooks(private val xposed: XposedInterface) {
         const val AREA_PROXY = "com.oplus.systemui.plugins.qs.customize.component.proxy.CellSizeChangeProxy"
         const val CALCULATOR = "com.oplus.systemui.plugins.qs.CellCalculatorManager"
         const val ADD_TILE = "com.oplus.systemui.plugins.qs.addtile.AddTileComponent"
+        const val TILE_CHECK = "com.oplus.systemui.plugins.qs.customize.data.algorithm.TileCheckHelper"
         const val GRID_INFO = "com.oplus.systemui.plugins.qs.customize.data.model.GridInfoEntity"
         const val ACTION_FOR_A = "com.oplus.systemui.plugins.qs.customize.data.repo.changeaction.BaseActionForA"
         const val EDIT_INTERACTOR = "com.oplus.systemui.plugins.qs.customize.viewmodel.interactor.TileEditInteractor"
