@@ -1,6 +1,6 @@
-testing/
-AIO-REJ/
-kernel-manifests/
-kernels/
-bbr/
-__pycache__/
+.gradle/
+build/
+local.properties
+*.keystore
+*.jks
+.idea/
