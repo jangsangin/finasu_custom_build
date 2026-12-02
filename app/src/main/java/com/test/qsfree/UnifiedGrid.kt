@@ -5,6 +5,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.FrameLayout
+import android.widget.ScrollView
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Method
 
@@ -25,11 +26,14 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
     private var root: ViewGroup? = null
     private var pageIndicator: View? = null
     private var container: FrameLayout? = null
+    /** Scrolls the grid when it is taller than the space of the two stock areas. */
+    private var scroller: ScrollView? = null
     private val items = LinkedHashMap<Long, Item>()
     private var editMode = false
     private var listening = false
     private var rebuildPosted = false
     private var reportedFailure = false
+    private var lastSummary = ""
 
     fun install() {
         val rootComponent = loader.loadClass(ROOT_COMPONENT)
@@ -61,16 +65,22 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         pageIndicator = runCatching { type.field("pageIndicatorParent").get(component) as? View }.getOrNull()
         val rootView = findRoot(personalView) ?: return
         root = rootView
-        container?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        scroller?.let { (it.parent as? ViewGroup)?.removeView(it) }
         items.clear()
         val grid = FrameLayout(rootView.context).apply {
             clipChildren = false
             clipToPadding = false
         }
-        rootView.addView(grid, FrameLayout.LayoutParams(0, 0))
+        val scroll = ScrollView(rootView.context).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(grid, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, 0))
+        }
+        rootView.addView(scroll, FrameLayout.LayoutParams(0, 0))
         container = grid
+        scroller = scroll
         // Follow the stock areas' place (they keep their layout, only hidden).
-        grid.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+        scroll.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
                 safely { followStockAreas() }
                 return true
@@ -103,11 +113,11 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         personal?.recycler?.visibility = stockVisibility
         other?.recycler?.visibility = stockVisibility
         pageIndicator?.visibility = stockVisibility
-        container?.visibility = if (hideStock) View.VISIBLE else View.GONE
+        scroller?.visibility = if (hideStock) View.VISIBLE else View.GONE
     }
 
     private fun followStockAreas() {
-        val grid = container ?: return
+        val grid = scroller ?: return
         val rootView = root ?: return
         val top = personal?.recycler ?: return
         val bottom = other?.recycler ?: return
@@ -153,7 +163,12 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
             val data = adapter.javaClass.findMethod("getDataList", 0)?.invoke(adapter) as? List<*> ?: continue
             data.forEachIndexed { index, gridData -> if (gridData != null && isRealItem(gridData)) entries += Triple(area, index, gridData) }
         }
-        val sizes = entries.map { (_, _, gridData) -> spanOf(gridData) }
+        // The top area merges two columns into one cell (DataConvertorKt.mergeTwoCols): its sizes are in
+        // half-width units, so a capsule is 1x1 there and 2x1 here (device test of 0.6: everything overlapped).
+        val sizes = entries.map { (area, _, gridData) ->
+            val span = spanOf(gridData)
+            if (area === top) span.copy(cols = span.cols * 2) else span
+        }
         val placements = GridPacker.pack(sizes, GridPacker.COLUMNS)
         val keep = HashSet<Long>()
         entries.forEachIndexed { order, (area, index, gridData) ->
@@ -171,6 +186,13 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
             params.topMargin = place.row * (metrics.cellHeight + metrics.vGap)
             if (item.view.parent == null) grid.addView(item.view, params) else item.view.layoutParams = params
         }
+        val rowsUsed = placements.maxOfOrNull { it.row + it.rows } ?: 0
+        val contentHeight = rowsUsed * (metrics.cellHeight + metrics.vGap)
+        val gridParams = grid.layoutParams
+        if (gridParams != null && gridParams.height != contentHeight) {
+            gridParams.height = contentHeight
+            grid.layoutParams = gridParams
+        }
         val gone = items.keys.filter { it !in keep }
         gone.forEach { key ->
             val item = items.remove(key) ?: return@forEach
@@ -179,6 +201,9 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         }
         items.values.forEach { setHolderListening(it.holder, listening) }
         applyStockVisibility()
+        val summary = "${entries.size} items"
+        if (summary == lastSummary) return
+        lastSummary = summary
         diag("unified grid: ${entries.size} items, ${placements.maxOfOrNull { it.row + it.rows } ?: 0} rows, cell ${metrics.cellWidth}x${metrics.cellHeight}")
     }
 
@@ -221,7 +246,7 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         val hGap = int("getHorizontalSpace")
         val vGap = int("getVerticalSpace")
         val used = GridPacker.COLUMNS * cellWidth + (GridPacker.COLUMNS - 1) * hGap
-        val left = ((grid.layoutParams?.width ?: used) - used).coerceAtLeast(0) / 2
+        val left = ((scroller?.layoutParams?.width ?: used) - used).coerceAtLeast(0) / 2
         return Metrics(cellWidth, cellHeight, hGap, vGap, left)
     }
 
