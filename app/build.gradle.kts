@@ -12,8 +12,8 @@ android {
         applicationId = "com.test.qsfree"
         minSdk = 35
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.8-test"
+        versionCode = 9
+        versionName = "0.9-test"
     }
 
     buildTypes {

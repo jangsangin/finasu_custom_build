@@ -27,7 +27,7 @@ import java.lang.reflect.Method
 internal class UnifiedGrid(private val xposed: XposedInterface, private val loader: ClassLoader) {
     private class Area(val component: Any, val recycler: ViewGroup)
 
-    private class Item(val holder: Any, val view: View, val key: Long, var spec: String = "")
+    private class Item(val holder: Any, val view: View, val key: Long, var spec: String = "", var topArea: Boolean = false)
 
     private var personal: Area? = null
     private var other: Area? = null
@@ -170,7 +170,7 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         if (grid.dragging) return
         val top = personal ?: return
         val bottom = other ?: return
-        val metrics = cellMetrics(bottom.recycler) ?: return
+        val metrics = cellMetrics(bottom.recycler, top.recycler) ?: return
         val entries = ArrayList<Triple<Area, Int, Any>>()
         for (area in listOf(top, bottom)) {
             val adapter = adapterOf(area) ?: continue
@@ -196,6 +196,7 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
             val item = items[key] ?: createItem(adapter, grid, index, key) ?: return@forEachIndexed
             items[key] = item
             item.spec = specs[order.size]
+            item.topArea = area === top
             bind(adapter, item.holder, index)
             order += item
         }
@@ -220,17 +221,17 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
     private fun applyPlaces() {
         val grid = container ?: return
         val m = metrics ?: return
+        val rows = rowLayout(places, m)
         laidOut.forEachIndexed { i, item ->
             val place = places.getOrNull(i) ?: return@forEachIndexed
             val params = (item.view.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(0, 0)
             params.width = place.cols * m.cellWidth + (place.cols - 1) * m.hGap
-            params.height = place.rows * m.cellHeight + (place.rows - 1) * m.vGap
+            params.height = rows.span(place.row, place.rows)
             params.leftMargin = m.left + place.col * (m.cellWidth + m.hGap)
-            params.topMargin = place.row * (m.cellHeight + m.vGap)
+            params.topMargin = rows.top(place.row)
             if (item.view.parent == null) grid.addView(item.view, params) else item.view.layoutParams = params
         }
-        val rowsUsed = (places.maxOfOrNull { it.row + it.rows } ?: 0) + if (editMode) 1 else 0
-        val contentHeight = rowsUsed * (m.cellHeight + m.vGap)
+        val contentHeight = rows.totalHeight + m.vGap
         val gridParams = grid.layoutParams
         if (gridParams != null && gridParams.height != contentHeight) {
             gridParams.height = contentHeight
@@ -270,12 +271,19 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
     private inner class ArrangeLayer(context: Context) : FrameLayout(context) {
         private val slop = ViewConfiguration.get(context).scaledTouchSlop
         private val gripSize = (context.resources.displayMetrics.density * GRIP_DP).toInt()
-        private val gripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCCFFFFFF.toInt() }
+        private val density = context.resources.displayMetrics.density
+        private val gripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xE6FFFFFF.toInt()
+            style = Paint.Style.STROKE
+            strokeWidth = 3 * density
+            strokeCap = Paint.Cap.ROUND
+        }
         private var target = -1
         private var resizing = false
         private var downX = 0f
         private var downY = 0f
         private var startPlaces: List<GridPacker.Place> = emptyList()
+        private var startRows: RowLayout? = null
         var dragging = false
             private set
 
@@ -307,6 +315,7 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
                     downX = ev.x
                     downY = ev.y
                     startPlaces = places
+                    startRows = metrics?.let { rowLayout(places, it) }
                     dragging = false
                     if (resizing) startDrag()
                     return resizing
@@ -337,16 +346,17 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
             val m = metrics ?: return
             val start = startPlaces.getOrNull(target) ?: return
             val pitchX = (m.cellWidth + m.hGap).toFloat()
-            val pitchY = (m.cellHeight + m.vGap).toFloat()
+            val rows = startRows ?: return
             val wanted = if (resizing) {
+                val bottom = rows.top(start.row) + rows.span(start.row, start.rows) + Math.round(dy)
                 start.copy(
                     cols = (start.cols + Math.round(dx / pitchX)).coerceIn(1, GridPacker.COLUMNS - start.col),
-                    rows = (start.rows + Math.round(dy / pitchY)).coerceIn(1, MAX_ROWS_PER_ITEM),
+                    rows = (rows.rowNearestBottom(bottom, start.row) - start.row + 1).coerceIn(1, MAX_ROWS_PER_ITEM),
                 )
             } else {
                 start.copy(
                     col = (start.col + Math.round(dx / pitchX)).coerceIn(0, GridPacker.COLUMNS - start.cols),
-                    row = (start.row + Math.round(dy / pitchY)).coerceAtLeast(0),
+                    row = rows.rowNearestTop(rows.top(start.row) + Math.round(dy)),
                 )
             }
             if (wanted == places.getOrNull(target)) return
@@ -358,10 +368,14 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         override fun dispatchDraw(canvas: Canvas) {
             super.dispatchDraw(canvas)
             if (!editMode) return
-            val radius = gripSize / 4f
+            // A short corner arc inside each item's bottom-right corner, like the stock resize handle.
+            val inset = 10 * density
+            val size = 18 * density
             laidOut.forEach { item ->
                 val v = item.view
-                canvas.drawCircle(v.right - radius * 1.5f, v.bottom - radius * 1.5f, radius, gripPaint)
+                val right = v.right - inset
+                val bottom = v.bottom - inset
+                canvas.drawArc(right - 2 * size, bottom - 2 * size, right, bottom, 0f, 90f, false, gripPaint)
             }
         }
     }
@@ -391,14 +405,14 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         runCatching { holder.javaClass.findMethod("setListening", 1) { it.parameterTypes[0] == Boolean::class.javaPrimitiveType }?.invoke(holder, enabled) }
     }
 
-    private class Metrics(val cellWidth: Int, val cellHeight: Int, val hGap: Int, val vGap: Int, val left: Int)
+    private class Metrics(val cellWidth: Int, val cellHeight: Int, val topCellHeight: Int, val hGap: Int, val vGap: Int, val left: Int)
 
     /** Cell size of the lower tile area (its 1x1 cell is the grid unit; capsules are 2x1, media 2x2). */
-    private fun cellMetrics(lower: ViewGroup): Metrics? {
-        val grid = container ?: return null
-        val manager = lower.javaClass.findMethod("getLayoutManager", 0)?.invoke(lower) ?: return null
-        val config = manager.javaClass.findMethod("getLayoutConfig", 0)?.invoke(manager) ?: return null
-        fun int(name: String) = config.javaClass.findMethod(name, 0)?.invoke(config) as? Int ?: 0
+    private fun cellMetrics(lower: ViewGroup, upper: ViewGroup): Metrics? {
+        val config = layoutConfigOf(lower) ?: return null
+        fun int(name: String, source: Any = config) = source.javaClass.findMethod(name, 0)?.invoke(source) as? Int ?: 0
+        // The top area's cell is a capsule row: shorter than a round tile with its label.
+        val topCellHeight = layoutConfigOf(upper)?.let { int("getCellHeight", it) }?.takeIf { it > 0 }
         val cellWidth = int("getCellWidth")
         val cellHeight = int("getCellHeight")
         if (cellWidth <= 0 || cellHeight <= 0) return null
@@ -406,8 +420,21 @@ internal class UnifiedGrid(private val xposed: XposedInterface, private val load
         val vGap = int("getVerticalSpace")
         val used = GridPacker.COLUMNS * cellWidth + (GridPacker.COLUMNS - 1) * hGap
         val left = ((scroller?.layoutParams?.width ?: used) - used).coerceAtLeast(0) / 2
-        return Metrics(cellWidth, cellHeight, hGap, vGap, left)
+        return Metrics(cellWidth, cellHeight, topCellHeight ?: cellHeight, hGap, vGap, left)
     }
+
+    private fun layoutConfigOf(recycler: ViewGroup): Any? {
+        val manager = recycler.javaClass.findMethod("getLayoutManager", 0)?.invoke(recycler) ?: return null
+        return manager.javaClass.findMethod("getLayoutConfig", 0)?.invoke(manager)
+    }
+
+    private fun rowLayout(at: List<GridPacker.Place>, m: Metrics) = RowLayout(
+        places = at,
+        unitHeights = laidOut.map { if (it.topArea) m.topCellHeight else m.cellHeight },
+        defaultHeight = m.cellHeight,
+        gap = m.vGap,
+        extraRows = if (editMode) 1 else 0,
+    )
 
     private fun adapterOf(area: Area): Any? = area.component.javaClass.findMethod("getTileAdapter", 0)?.invoke(area.component)
 
