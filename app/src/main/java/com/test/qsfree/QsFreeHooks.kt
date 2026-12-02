@@ -69,7 +69,9 @@ internal class QsFreeHooks(private val xposed: XposedInterface) {
             .forEach { method ->
                 hook(method) { chain ->
                     try {
-                        chain.proceed()
+                        chain.proceed().also {
+                            if (method.name == "onActionDown") diag("resize handle down -> $it")
+                        }
                     } catch (error: Throwable) {
                         log(Log.WARN, "Resize gesture failed in ${method.name}; ignored", error)
                         false
@@ -186,8 +188,17 @@ internal class QsFreeHooks(private val xposed: XposedInterface) {
             args[1] = topAreaGrid(args[1])
         }
         val actionForA = loader.loadClass(ACTION_FOR_A)
-        before(actionForA.method("apply", List::class.java, gridClass, List::class.java, loader.loadClass(CONTINUATION))) { _, args ->
-            args[1] = topAreaGrid(args[1])
+        hook(actionForA.method("apply", List::class.java, gridClass, List::class.java, loader.loadClass(CONTINUATION))) { chain ->
+            val args = chain.args.toTypedArray()
+            safely { args[1] = topAreaGrid(args[1]) }
+            val action = chain.thisObject?.javaClass?.simpleName
+            if (args[1] != null) diag("top-area action $action grid=${args[1]} tiles=${(args[0] as? List<*>)?.size}")
+            try {
+                chain.proceed(args)
+            } catch (error: Throwable) {
+                log(Log.WARN, "top-area action $action failed", error)
+                throw error
+            }
         }
         val interactor = loader.loadClass(EDIT_INTERACTOR)
         val interactorGrid = interactor.field("gridInfo")
@@ -196,16 +207,24 @@ internal class QsFreeHooks(private val xposed: XposedInterface) {
             synchronized(interactorGrid) {
                 val original = runCatching { interactorGrid.get(self) }.getOrNull()
                 val enlarged = runCatching { topAreaGrid(original) }.getOrNull()
-                if (original == null || enlarged == null || enlarged === original) return@hook chain.proceed()
-                interactorGrid.set(self, enlarged)
-                try {
+                val result = if (original == null || enlarged == null || enlarged === original) {
                     chain.proceed()
-                } finally {
-                    interactorGrid.set(self, original)
+                } else {
+                    interactorGrid.set(self, enlarged)
+                    try {
+                        chain.proceed()
+                    } finally {
+                        interactorGrid.set(self, original)
+                    }
                 }
+                diag("resize sizes for top-area tile #${chain.args[0]} grid=${enlarged ?: original} -> $result")
+                result
             }
         }
     }
+
+    /** Test-build diagnostics, only for user actions in the editor (no per-frame calls). */
+    private fun diag(message: String) = log(Log.INFO, "[diag] $message")
 
     private fun hook(method: Executable, hooker: XposedInterface.Hooker) {
         method.isAccessible = true
