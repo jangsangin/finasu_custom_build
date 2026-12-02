@@ -163,6 +163,23 @@ internal class QsFreeHooks(private val xposed: XposedInterface) {
             return if (wanted == rows) grid else newGrid.newInstance(userId.getInt(grid), gridCol.getInt(grid), wanted)
         }
 
+        // LocationAlgHelper keeps one static cell table for the top area and only allocates a page's table when
+        // it is missing, so a table first built for 4 rows was reused for 6 and getLocTile overflowed (device
+        // crash in DragSwapAlg). Give it the top area's rows and rebuild a table of the wrong size.
+        val locationAlg = loader.loadClass(LOCATION_ALG)
+        val pageTables = locationAlg.field("pageTileInfos")
+        before(locationAlg.method("refreshPageUseInfos", gridClass, List::class.java)) { _, args ->
+            val grid = topAreaGrid(args[0]) ?: return@before
+            args[0] = grid
+            val rows = gridRow.getInt(grid)
+            val cols = gridCol.getInt(grid)
+            val pages = pageTables.get(null) as? Array<Any?> ?: return@before
+            for (index in pages.indices) {
+                val table = pages[index] as? Array<*> ?: continue
+                val tableCols = (table.firstOrNull() as? Array<*>)?.size
+                if (table.size != rows || tableCols != cols) pages[index] = null
+            }
+        }
         val actionForA = loader.loadClass(ACTION_FOR_A)
         before(actionForA.method("apply", List::class.java, gridClass, List::class.java, loader.loadClass(CONTINUATION))) { _, args ->
             args[1] = topAreaGrid(args[1])
